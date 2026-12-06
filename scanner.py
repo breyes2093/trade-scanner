@@ -28,7 +28,7 @@ import yfinance as yf
 MAX_LOSS = 10.00        # most you're okay losing on one trade, in dollars
 ACCOUNT_SIZE = 200.00   # money in your Fidelity account (it won't suggest more shares than you can afford)
 MIN_PRICE = 5.00        # skip penny stocks under this price
-REWARD_TO_RISK = 2.0    # target = 2 times your risk
+REWARD_TO_RISK = 3.0    # target = 3 times your risk
 UNIVERSE_SIZE = 500     # how many of the most traded stocks to watch
 # ===============================================================================
 
