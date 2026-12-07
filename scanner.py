@@ -8,7 +8,8 @@ It NEVER places trades. It only alerts you. You do the buying yourself.
 Ways to run:
   python scanner.py --loop      PC mode: checks every minute, 9:25am to 4:05pm ET, all day every weekday
   python scanner.py --once      run one check right now
-  python scanner.py --backup    cloud mode: one check, but only if the PC is off
+  python scanner.py --backup    one check, but only if the PC is off
+  python scanner.py --cloud     cloud mode: stays on for hours, scans every minute while the PC is off
   python scanner.py --test      sends a test alert to your phone
 """
 
@@ -28,16 +29,22 @@ import yfinance as yf
 MAX_LOSS = 10.00        # most you're okay losing on one trade, in dollars
 ACCOUNT_SIZE = 200.00   # money in your Fidelity account (it won't suggest more shares than you can afford)
 MIN_PRICE = 5.00        # skip penny stocks under this price
-REWARD_TO_RISK = 3.0    # target = 3 times your risk
+REWARD_TO_RISK = 2.25   # target = 2.25 times your risk
 UNIVERSE_SIZE = 500     # how many of the most traded stocks to watch
+SKIP_TICKERS = set()    # stocks you never want alerts for, e.g. {"PCG"}
+MIN_MOVE = 0.0035       # skip slow stocks: candles must move at least 0.35% on average
 # ===============================================================================
 
 # Breakout rules (the "ball bouncing" pattern on 5 minute candles)
 ZONE_BARS = 8           # flat area = last 8 candles (40 minutes)
 MAX_ZONE_RANGE = 0.015  # flat means the area is no taller than 1.5% of the price
 PRIOR_DROP = 0.01       # before the flat area, price was at least 1% higher (ball rolled down)
-VOLUME_BOOST = 1.5      # breakout candle has 1.5x the normal buying volume
+VOLUME_BOOST = 2.0      # breakout candle has 2x the normal buying volume (stronger signals only)
 MAX_CHASE = 0.01        # skip if it already ran more than 1% above the flat area
+EARLIEST = dt.time(9, 45)   # no alerts in the first 15 minutes (too jumpy)
+LATEST = dt.time(15, 30)    # no alerts after 3:30pm (not enough time to hit target)
+SPY_MAX_DROP = 0.005        # no alerts when the whole market (SPY) is down more than 0.5% today
+MAX_ALERTS_PER_CHECK = 3    # only send the best few at a time
 
 ET = ZoneInfo("America/New_York")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -148,6 +155,10 @@ def pc_is_running(topic):
     return len(recent_messages(f"{topic}-pc", "3m")) > 0
 
 
+def cloud_is_running(topic):
+    return len(recent_messages(f"{topic}-cloud", "3m")) > 0
+
+
 # ---------------------------- stock list ----------------------------
 
 _universe_cache = {"date": None, "tickers": []}
@@ -223,11 +234,23 @@ def check(ticker, df):
     zone = today.iloc[-(ZONE_BARS + 1):-1]    # the flat area before it
     before = df[df.index < zone.index[0]].tail(24)
 
+    if not (EARLIEST <= bar.name.time() <= LATEST):                  # bad time of day
+        return None
+    today_open = float(today["Open"].iloc[0])
+    yesterday = df[df.index.date < now.date()]
+    prev_close = float(yesterday["Close"].iloc[-1]) if len(yesterday) else None
+
     zone_high = float(zone["High"].max())
     zone_low = float(zone["Low"].min())
     price = float(bar["Close"])
 
-    if price < MIN_PRICE:
+    if price < MIN_PRICE or ticker in SKIP_TICKERS:
+        return None
+    if price <= today_open or (prev_close is not None and price <= prev_close):  # down for the day
+        return None
+    recent = df.tail(24)
+    avg_move = float(((recent["High"] - recent["Low"]) / recent["Close"]).mean())
+    if avg_move < MIN_MOVE:                                          # too slow
         return None
     if (zone_high - zone_low) / zone_low > MAX_ZONE_RANGE:          # not flat enough
         return None
@@ -255,6 +278,7 @@ def check(ticker, df):
         "ticker": ticker, "price": round(price, 2), "max_buy": max_buy, "stop": stop,
         "target": target, "shares": shares, "max_loss": round(shares * risk_at_max, 2),
         "cost": round(shares * max_buy, 2), "time": f"{bar.name:%I:%M %p}",
+        "strength": float(bar["Volume"]) / avg_vol,
     }
 
 
@@ -270,10 +294,34 @@ def alert_text(a):
     )
 
 
+def market_ok(frames):
+    """False when the whole market (SPY) is down too much today."""
+    df = frames.get("SPY")
+    if df is None or df.empty:
+        return True
+    try:
+        if df.index.tz is None:
+            df.index = df.index.tz_localize("UTC")
+        df = df.tz_convert(ET)
+        today = df[df.index.date == now_et().date()]
+        yesterday = df[df.index.date < now_et().date()]
+        if today.empty or yesterday.empty:
+            return True
+        change = float(today["Close"].iloc[-1]) / float(yesterday["Close"].iloc[-1]) - 1
+        return change > -SPY_MAX_DROP
+    except Exception:
+        return True
+
+
 def scan_once(topic, alerted):
     tickers = get_universe()
+    if "SPY" not in tickers:
+        tickers = tickers + ["SPY"]
     frames = download(tickers)
-    found = 0
+    if not market_ok(frames):
+        log(f"Market (SPY) is down more than {SPY_MAX_DROP:.1%} today. Skipping alerts.")
+        return
+    picks = []
     for t, df in frames.items():
         if t in alerted:
             continue
@@ -282,21 +330,32 @@ def scan_once(topic, alerted):
         except Exception:
             a = None
         if a:
-            send(topic, f"{t} breakout", alert_text(a))
-            alerted.add(t)
-            found += 1
-            log(f"ALERT {t}: buy up to {a['max_buy']}, stop {a['stop']}, target {a['target']}, {a['shares']} shares")
-    log(f"Checked {len(frames)} stocks, {found} new alerts")
+            picks.append(a)
+    picks.sort(key=lambda a: a["strength"], reverse=True)
+    for a in picks[:MAX_ALERTS_PER_CHECK]:
+        t = a["ticker"]
+        send(topic, f"{t} breakout", alert_text(a))
+        alerted.add(t)
+        log(f"ALERT {t}: buy up to {a['max_buy']}, stop {a['stop']}, target {a['target']}, {a['shares']} shares")
+    log(f"Checked {len(frames)} stocks, {len(picks)} setups, sent the best {min(len(picks), MAX_ALERTS_PER_CHECK)}")
 
 
 # ---------------------------- modes ----------------------------
 
 def run_loop():
     topic = get_topic()
+    me = os.path.abspath(__file__)
+    started_mtime = os.path.getmtime(me)
     log("Scanner started (PC mode). Leave this window open.")
     alerted, started_today = set(), None
     while True:
         t0 = time.time()
+        try:
+            if os.path.getmtime(me) != started_mtime:
+                log("Scanner was updated, restarting with the new version...")
+                os.execv(sys.executable, [sys.executable, me, "--loop"])
+        except Exception as e:
+            log(f"Restart failed: {e}")
         if in_window():
             heartbeat(topic)
             today = now_et().date()
@@ -326,6 +385,33 @@ def run_once(backup=False):
     scan_once(topic, alerted)
 
 
+def run_cloud():
+    """Cloud backup: stays on for hours, scans every minute whenever the PC is off."""
+    topic = get_topic()
+    if cloud_is_running(topic):
+        log("Another cloud backup is already on. Exiting.")
+        return
+    start = time.time()
+    log("Cloud backup on.")
+    while time.time() - start < 5.7 * 3600:
+        t0 = time.time()
+        now = now_et()
+        if now.weekday() >= 5 or now.time() > dt.time(16, 5):
+            log("Market window over. Exiting.")
+            return
+        try:
+            requests.post(f"{NTFY}/{topic}-cloud", data=b"alive", timeout=10)
+        except Exception:
+            pass
+        if in_window() and not pc_is_running(topic):
+            try:
+                scan_once(topic, already_alerted_today(topic))
+            except Exception as e:
+                log(f"Scan error: {e}")
+        time.sleep(max(5, 60 - (time.time() - t0)))
+    log("Time limit reached. The next scheduled backup takes over.")
+
+
 def run_test():
     topic = get_topic()
     send(topic, "TEST breakout", alert_text({
@@ -341,5 +427,7 @@ if __name__ == "__main__":
         run_test()
     elif "--loop" in args:
         run_loop()
+    elif "--cloud" in args:
+        run_cloud()
     else:
         run_once(backup="--backup" in args)
