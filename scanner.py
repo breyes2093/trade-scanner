@@ -24,10 +24,12 @@ from zoneinfo import ZoneInfo
 import requests
 import pandas as pd
 import yfinance as yf
+import logging
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)  # hide harmless "failed download" noise
 
 # ===================== YOUR SETTINGS (change these anytime) =====================
 MAX_LOSS = 10.00        # most you're okay losing on one trade, in dollars
-ACCOUNT_SIZE = 200.00   # money in your Fidelity account (it won't suggest more shares than you can afford)
+ACCOUNT_SIZE = 100.00   # most to spend on one trade (so you can hold a few different stocks)
 MIN_PRICE = 5.00        # skip penny stocks under this price
 REWARD_TO_RISK = 2.25   # target = 2.25 times your risk
 UNIVERSE_SIZE = 500     # how many of the most traded stocks to watch
@@ -38,7 +40,6 @@ MIN_MOVE = 0.0035       # skip slow stocks: candles must move at least 0.35% on 
 # Breakout rules (the "ball bouncing" pattern on 5 minute candles)
 ZONE_BARS = 8           # flat area = last 8 candles (40 minutes)
 MAX_ZONE_RANGE = 0.015  # flat means the area is no taller than 1.5% of the price
-PRIOR_DROP = 0.01       # before the flat area, price was at least 1% higher (ball rolled down)
 VOLUME_BOOST = 2.0      # breakout candle has 2x the normal buying volume (stronger signals only)
 MAX_CHASE = 0.01        # skip if it already ran more than 1% above the flat area
 EARLIEST = dt.time(9, 45)   # no alerts in the first 15 minutes (too jumpy)
@@ -105,16 +106,99 @@ def in_window(t=None):
 
 # ---------------------------- alerts (ntfy) ----------------------------
 
-def send(topic, title, message, priority="high", tags="chart_with_upwards_trend"):
+def _read(name):
+    path = os.path.join(HERE, name)
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    return ""
+
+
+def telegram_token():
+    raw = os.environ.get("TELEGRAM_TOKEN", "") or _read("telegram.txt") or ""
+    return "".join(raw.split())  # drop any spaces or line breaks from copy/paste
+
+
+_tg_chat = {"id": None}
+
+
+def telegram_chat(token):
+    """Your Telegram chat id. Found automatically after you message your bot once."""
+    if _tg_chat["id"]:
+        return _tg_chat["id"]
+    chat = os.environ.get("TELEGRAM_CHAT", "").strip() or _read("telegram_chat.txt")
+    if not chat:
+        try:
+            r = requests.get(f"https://api.telegram.org/bot{token}/getUpdates", timeout=15).json()
+            if not r.get("ok"):
+                log(f"Telegram rejected the token: {r.get('description')}")
+            for u in reversed(r.get("result", [])):
+                msg = u.get("message") or u.get("edited_message") or {}
+                if msg.get("chat", {}).get("id"):
+                    chat = str(msg["chat"]["id"])
+                    break
+            if chat:
+                try:
+                    with open(os.path.join(HERE, "telegram_chat.txt"), "w", encoding="utf-8") as f:
+                        f.write(chat)
+                except Exception:
+                    pass
+        except Exception as e:
+            log(f"Telegram lookup failed: {e}")
+    _tg_chat["id"] = chat or None
+    return _tg_chat["id"]
+
+
+def send_telegram(title, message):
+    token = telegram_token()
+    if not token:
+        return False
+    chat = telegram_chat(token)
+    if not chat:
+        log("Telegram: send your bot any message first so it knows where to reach you.")
+        return False
     try:
-        requests.post(
-            f"{NTFY}/{topic}",
-            data=message.encode("utf-8"),
-            headers={"Title": title, "Priority": priority, "Tags": tags},
-            timeout=15,
-        )
+        r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                          data={"chat_id": chat, "text": f"{title}\n{message}"}, timeout=15)
+        if r.status_code == 200:
+            return True
+        log(f"Telegram said {r.status_code} {r.text[:120]}")
     except Exception as e:
-        log(f"Could not send alert: {e}")
+        log(f"Telegram failed: {e}")
+    return False
+
+
+def send_ntfy(topic, title, message, priority, tags):
+    for attempt in range(2):
+        try:
+            r = requests.post(
+                f"{NTFY}/{topic}",
+                data=message.encode("utf-8"),
+                headers={"Title": title, "Priority": priority, "Tags": tags},
+                timeout=15,
+            )
+            if r.status_code == 200:
+                return True
+            log(f"ntfy said {r.status_code} {r.text[:100]}")
+        except Exception as e:
+            log(f"ntfy failed: {e}")
+        time.sleep(3)
+    return False
+
+
+def send(topic, title, message, priority="high", tags="chart_with_upwards_trend"):
+    """Send an alert: Telegram first (no daily limit), ntfy as backup. Returns True if delivered."""
+    if send_telegram(title, message):
+        # quiet record so the PC and the cloud never send the same alert twice
+        try:
+            requests.post(f"{NTFY}/{topic}-log", data=b"sent", headers={"Title": title}, timeout=10)
+        except Exception:
+            pass
+        return True
+    if send_ntfy(topic, title, message, priority, tags):
+        return True
+    log(f"ALERT NOT DELIVERED ({title})")
+    return False
 
 
 def recent_messages(topic, since):
@@ -137,11 +221,21 @@ def recent_messages(topic, since):
 def already_alerted_today(topic):
     start = int(dt.datetime.combine(now_et().date(), dt.time(0, 0), ET).timestamp())
     tickers = set()
-    for m in recent_messages(topic, str(start)):
-        title = m.get("title", "")
-        if title.endswith(" breakout"):
-            tickers.add(title.split()[0])
+    for t in (topic, f"{topic}-log"):
+        for m in recent_messages(t, str(start)):
+            title = m.get("title", "")
+            if title.endswith(" breakout"):
+                tickers.add(title.split()[0])
     return tickers
+
+
+def scanner_on_sent_today(topic):
+    start = int(dt.datetime.combine(now_et().date(), dt.time(0, 0), ET).timestamp())
+    return any(m.get("title") == "Scanner on"
+               for t in (topic, f"{topic}-log") for m in recent_messages(t, str(start)))
+
+
+HEARTBEAT_EVERY = 600   # seconds between "I'm alive" pings (ntfy free plan allows ~250 messages a day)
 
 
 def heartbeat(topic):
@@ -152,11 +246,11 @@ def heartbeat(topic):
 
 
 def pc_is_running(topic):
-    return len(recent_messages(f"{topic}-pc", "3m")) > 0
+    return len(recent_messages(f"{topic}-pc", "15m")) > 0
 
 
 def cloud_is_running(topic):
-    return len(recent_messages(f"{topic}-cloud", "3m")) > 0
+    return len(recent_messages(f"{topic}-cloud", "15m")) > 0
 
 
 # ---------------------------- stock list ----------------------------
@@ -218,6 +312,14 @@ def download(tickers):
 
 # ---------------------------- the breakout check ----------------------------
 
+REJECTS = {}
+
+
+def _no(reason):
+    REJECTS[reason] = REJECTS.get(reason, 0) + 1
+    return None
+
+
 def check(ticker, df):
     """Returns an alert dict if the stock just broke out of a flat area, else None."""
     if df.index.tz is None:
@@ -228,14 +330,14 @@ def check(ticker, df):
     df = df[df.index + pd.Timedelta(minutes=5) <= now]
     today = df[df.index.date == now.date()]
     if len(today) < ZONE_BARS + 1:
-        return None
+        return _no("not enough candles yet")
 
     bar = today.iloc[-1]                      # the newest finished candle
     zone = today.iloc[-(ZONE_BARS + 1):-1]    # the flat area before it
     before = df[df.index < zone.index[0]].tail(24)
 
     if not (EARLIEST <= bar.name.time() <= LATEST):                  # bad time of day
-        return None
+        return _no("bad time of day")
     today_open = float(today["Open"].iloc[0])
     yesterday = df[df.index.date < now.date()]
     prev_close = float(yesterday["Close"].iloc[-1]) if len(yesterday) else None
@@ -245,24 +347,22 @@ def check(ticker, df):
     price = float(bar["Close"])
 
     if price < MIN_PRICE or ticker in SKIP_TICKERS:
-        return None
+        return _no("under $5 or skipped")
     if price <= today_open or (prev_close is not None and price <= prev_close):  # down for the day
-        return None
+        return _no("down for the day")
     recent = df.tail(24)
     avg_move = float(((recent["High"] - recent["Low"]) / recent["Close"]).mean())
     if avg_move < MIN_MOVE:                                          # too slow
-        return None
+        return _no("too slow")
     if (zone_high - zone_low) / zone_low > MAX_ZONE_RANGE:          # not flat enough
-        return None
-    if before.empty or float(before["High"].max()) < zone_high * (1 + PRIOR_DROP):  # no roll down first
-        return None
+        return _no("no flat area")
     if not (price > zone_high and price > float(bar["Open"])):      # no green break above
-        return None
+        return _no("no breakout")
     avg_vol = float(zone["Volume"].mean())
     if avg_vol <= 0 or float(bar["Volume"]) < VOLUME_BOOST * avg_vol:  # not enough buying
-        return None
+        return _no("not enough volume")
     if price > zone_high * (1 + MAX_CHASE):                          # already ran too far
-        return None
+        return _no("ran too far")
 
     stop = round(zone_low - max(0.01, zone_low * 0.002), 2)
     risk = price - stop
@@ -273,7 +373,7 @@ def check(ticker, df):
     target = round(max_buy + REWARD_TO_RISK * risk_at_max, 2)
     shares = min(math.floor(MAX_LOSS / risk_at_max), math.floor(ACCOUNT_SIZE / max_buy))
     if shares < 1:
-        return None
+        return _no("too expensive")
     return {
         "ticker": ticker, "price": round(price, 2), "max_buy": max_buy, "stop": stop,
         "target": target, "shares": shares, "max_loss": round(shares * risk_at_max, 2),
@@ -322,6 +422,7 @@ def scan_once(topic, alerted):
         log(f"Market (SPY) is down more than {SPY_MAX_DROP:.1%} today. Skipping alerts.")
         return
     picks = []
+    REJECTS.clear()
     for t, df in frames.items():
         if t in alerted:
             continue
@@ -334,10 +435,12 @@ def scan_once(topic, alerted):
     picks.sort(key=lambda a: a["strength"], reverse=True)
     for a in picks[:MAX_ALERTS_PER_CHECK]:
         t = a["ticker"]
-        send(topic, f"{t} breakout", alert_text(a))
-        alerted.add(t)
+        if send(topic, f"{t} breakout", alert_text(a)):
+            alerted.add(t)
         log(f"ALERT {t}: buy up to {a['max_buy']}, stop {a['stop']}, target {a['target']}, {a['shares']} shares")
     log(f"Checked {len(frames)} stocks, {len(picks)} setups, sent the best {min(len(picks), MAX_ALERTS_PER_CHECK)}")
+    if REJECTS:
+        log("  Skipped because: " + ", ".join(f"{k} {v}" for k, v in sorted(REJECTS.items(), key=lambda x: -x[1])))
 
 
 # ---------------------------- modes ----------------------------
@@ -347,7 +450,7 @@ def run_loop():
     me = os.path.abspath(__file__)
     started_mtime = os.path.getmtime(me)
     log("Scanner started (PC mode). Leave this window open.")
-    alerted, started_today = set(), None
+    alerted, started_today, last_beat = set(), None, 0
     while True:
         t0 = time.time()
         try:
@@ -357,12 +460,15 @@ def run_loop():
         except Exception as e:
             log(f"Restart failed: {e}")
         if in_window():
-            heartbeat(topic)
+            if time.time() - last_beat >= HEARTBEAT_EVERY:
+                heartbeat(topic)
+                last_beat = time.time()
             today = now_et().date()
             if started_today != today:
                 alerted = already_alerted_today(topic)
-                send(topic, "Scanner on", "Your PC is watching the market today.",
-                     priority="low", tags="white_check_mark")
+                if not scanner_on_sent_today(topic):
+                    send(topic, "Scanner on", "Your PC is watching the market today.",
+                         priority="low", tags="white_check_mark")
                 started_today = today
             try:
                 scan_once(topic, alerted)
@@ -392,6 +498,7 @@ def run_cloud():
         log("Another cloud backup is already on. Exiting.")
         return
     start = time.time()
+    last_beat = 0
     log("Cloud backup on.")
     while time.time() - start < 5.7 * 3600:
         t0 = time.time()
@@ -399,10 +506,12 @@ def run_cloud():
         if now.weekday() >= 5 or now.time() > dt.time(16, 5):
             log("Market window over. Exiting.")
             return
-        try:
-            requests.post(f"{NTFY}/{topic}-cloud", data=b"alive", timeout=10)
-        except Exception:
-            pass
+        if time.time() - last_beat >= HEARTBEAT_EVERY:
+            try:
+                requests.post(f"{NTFY}/{topic}-cloud", data=b"alive", timeout=10)
+            except Exception:
+                pass
+            last_beat = time.time()
         if in_window() and not pc_is_running(topic):
             try:
                 scan_once(topic, already_alerted_today(topic))
